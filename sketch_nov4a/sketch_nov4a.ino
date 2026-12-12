@@ -1,5 +1,27 @@
 #include "config.h"
+
+// Valores por defecto del BMP180 si config.h no los define.
+#ifndef BMP180_ENABLED
+#define BMP180_ENABLED 1
+#endif
+#ifndef BMP_SDA_PIN
+#define BMP_SDA_PIN 6
+#endif
+#ifndef BMP_SCL_PIN
+#define BMP_SCL_PIN 7
+#endif
+#ifndef BMP_ROLE
+#define BMP_ROLE "ambient"
+#endif
+#ifndef BMP_PUBLISH_ALTITUDE
+#define BMP_PUBLISH_ALTITUDE 1
+#endif
+
 #include "DHT.h"
+#if BMP180_ENABLED
+#include <Wire.h>
+#include <Adafruit_BMP085.h>
+#endif
 #include <ctype.h>
 #include <string.h>
 #include <WiFi.h>
@@ -11,8 +33,15 @@
 
 // Requiere la librería ArduinoMqttClient (IDE de Arduino: ArduinoMqttClient, de Arduino).
 
-#define DHTPIN 4       // GPIO del ESP32-C3 conectado al pin DAT del DHT22
-#define DHTTYPE DHT22  // Definimos que el sensor es un DHT22
+// DHT22 #1: DAT en GPIO 4 (serigrafía "4" en ESP32-C3 SuperMini / DevKit).
+#ifndef DHT1_PIN
+#define DHT1_PIN 4
+#endif
+// DHT22 #2: DAT en GPIO 5 (serigrafía "5" — pin libre junto al 4).
+#ifndef DHT2_PIN
+#define DHT2_PIN 5
+#endif
+#define DHTTYPE DHT22
 
 // Tope de cada espera MQTT: la conexión al broker y, en QoS 2, PUBREC y PUBCOMP.
 const unsigned long MQTT_TIMEOUT_MS = 10000;
@@ -33,7 +62,12 @@ struct DeviceConfig {
   uint16_t sleepMin;
 };
 
-DHT dht(DHTPIN, DHTTYPE);
+DHT dht1(DHT1_PIN, DHTTYPE);
+DHT dht2(DHT2_PIN, DHTTYPE);
+#if BMP180_ENABLED
+Adafruit_BMP085 bmp;
+bool bmpStarted = false;
+#endif
 WiFiClient wifiClient;
 MqttClient mqtt(wifiClient);
 Preferences prefs;
@@ -771,20 +805,169 @@ bool publishStatus() {
   return true;
 }
 
-bool publishData() {
-  float humedad = dht.readHumidity();
-  float temperatura = dht.readTemperature();
-
-  if (isnan(humedad) || isnan(temperatura)) {
-    Serial.println(F("¡Error! No se pudo leer el sensor DHT22. Revisa las conexiones."));
+bool readDhtOnce(DHT& sensor, float& tempOut, float& humOut) {
+  float hum = sensor.readHumidity();
+  float temp = sensor.readTemperature();
+  if (isnan(hum) || isnan(temp)) {
     return false;
   }
+  tempOut = temp;
+  humOut = hum;
+  return true;
+}
 
-  Serial.print(F("Humedad: "));
-  Serial.print(humedad, 1);
-  Serial.print(F("%  |  Temperatura: "));
-  Serial.print(temperatura, 1);
-  Serial.println(F("°C"));
+bool readDht(DHT& sensor, const char* label, const char* role, float& tempOut, float& humOut) {
+  // Hasta 3 intentos: el DHT22 a veces falla el primer muestreo tras deep sleep.
+  for (uint8_t intento = 1; intento <= 3; intento++) {
+    if (readDhtOnce(sensor, tempOut, humOut)) {
+      Serial.print(F("DHT22 "));
+      Serial.print(label);
+      Serial.print(F(" ["));
+      Serial.print(role);
+      Serial.print(F("]: "));
+      Serial.print(tempOut, 1);
+      Serial.print(F("°C  "));
+      Serial.print(humOut, 1);
+      Serial.println(F("%"));
+      return true;
+    }
+    if (intento < 3) {
+      delay(2100);
+    }
+  }
+  Serial.print(F("DHT22 "));
+  Serial.print(label);
+  Serial.print(F(" ("));
+  Serial.print(role);
+  Serial.println(F("): sin lectura tras 3 intentos. DAT/VCC/GND o pull-up 4.7k."));
+  return false;
+}
+
+void appendDhtSensor(JsonBuf& json, bool& first, const char* role, float temp, float hum) {
+  char tempStr[16];
+  char humStr[16];
+  dtostrf(temp, 0, 1, tempStr);
+  dtostrf(hum, 0, 1, humStr);
+  if (!first) {
+    jbAdd(json, ",");
+  }
+  first = false;
+  jbAdd(json, "{\"type\":\"temp-humidity-sensor\",\"sensorModel\":\"DHT22\",\"role\":");
+  jbQuoted(json, role);
+  jbAdd(json, ",\"data\":{\"temp\":");
+  jbAdd(json, tempStr);
+  jbAdd(json, ",\"humi\":");
+  jbAdd(json, humStr);
+  jbAdd(json, "}}");
+}
+
+// Lee el BMP180: presión de la estación en hPa y temperatura interna del chip.
+// Hasta 3 intentos; valida rangos (300-1100 hPa, -40..85 °C).
+bool readBmp(float& pressureHpa, float& tempC) {
+#if BMP180_ENABLED
+  for (uint8_t intento = 1; intento <= 3; intento++) {
+    if (!bmpStarted) {
+      bmpStarted = bmp.begin(BMP085_ULTRAHIGHRES, &Wire);
+    }
+    if (bmpStarted) {
+      const float p = bmp.readPressure() / 100.0f;
+      const float t = bmp.readTemperature();
+      if (!isnan(p) && !isnan(t) && p >= 300.0f && p <= 1100.0f && t >= -40.0f && t <= 85.0f) {
+        pressureHpa = p;
+        tempC = t;
+        Serial.print(F("BMP180 ["));
+        Serial.print(BMP_ROLE);
+        Serial.print(F("]: "));
+        Serial.print(p, 1);
+        Serial.print(F(" hPa  "));
+        Serial.print(t, 1);
+        Serial.println(F("°C"));
+        return true;
+      }
+    }
+    if (intento < 3) {
+      delay(200);
+    }
+  }
+  Serial.println(F("BMP180: sin lectura. Revisá 3V3/GND y SDA=GPIO6, SCL=GPIO7 (I2C 0x77)."));
+#endif
+  return false;
+}
+
+// Presión reducida al nivel del mar (hPa) con la altitud real de la estación (fórmula barométrica).
+float seaLevelHpa(float stationHpa, float altitudeM) {
+  return stationHpa / powf(1.0f - altitudeM / 44330.0f, 5.255f);
+}
+
+// Altitud de presión (m) con atmósfera estándar: aproximada, depende del clima.
+float pressureAltitudeM(float stationHpa) {
+  return 44330.0f * (1.0f - powf(stationHpa / 1013.25f, 1.0f / 5.255f));
+}
+
+void appendBmpSensor(JsonBuf& json, bool& first, const char* role, float pressureHpa, float tempC) {
+  char pressStr[16];
+  char tempStr[16];
+  dtostrf(pressureHpa, 0, 1, pressStr);
+  dtostrf(tempC, 0, 1, tempStr);
+  if (!first) {
+    jbAdd(json, ",");
+  }
+  first = false;
+  jbAdd(json, "{\"type\":\"pressure-sensor\",\"sensorModel\":\"BMP180\",\"role\":");
+  jbQuoted(json, role);
+  jbAdd(json, ",\"data\":{\"pressure\":");
+  jbAdd(json, pressStr);
+#ifdef STATION_ALTITUDE_M
+  {
+    char seaStr[16];
+    dtostrf(seaLevelHpa(pressureHpa, (float)STATION_ALTITUDE_M), 0, 1, seaStr);
+    jbAdd(json, ",\"seaLevel\":");
+    jbAdd(json, seaStr);
+    Serial.print(F("Presión a nivel del mar: "));
+    Serial.print(seaStr);
+    Serial.println(F(" hPa"));
+  }
+#endif
+#if BMP_PUBLISH_ALTITUDE
+  {
+    char altStr[16];
+    dtostrf(pressureAltitudeM(pressureHpa), 0, 0, altStr);
+    jbAdd(json, ",\"altitude\":");
+    jbAdd(json, altStr);
+  }
+#endif
+  jbAdd(json, ",\"temp\":");
+  jbAdd(json, tempStr);
+  jbAdd(json, "}}");
+}
+
+bool publishData() {
+  float t1 = NAN;
+  float h1 = NAN;
+  float t2 = NAN;
+  float h2 = NAN;
+  float pressure = NAN;
+  float bmpTemp = NAN;
+  const bool ok1 = readDht(dht1, "GPIO4", SENSOR_ROLE_1, t1, h1);
+  delay(100);
+  const bool ok2 = readDht(dht2, "GPIO5", SENSOR_ROLE_2, t2, h2);
+  const bool okBmp = readBmp(pressure, bmpTemp);
+
+  Serial.print(F("Sensores OK: "));
+  Serial.print((ok1 ? 1 : 0) + (ok2 ? 1 : 0) + (okBmp ? 1 : 0));
+#if BMP180_ENABLED
+  Serial.println(F("/3"));
+#else
+  Serial.println(F("/2"));
+#endif
+  if (!ok2) {
+    Serial.println(F("Falta outdoor: cableá DAT del 2.º DHT22 al pin serigrafía \"5\" (GPIO5)."));
+  }
+
+  if (!ok1 && !ok2 && !okBmp) {
+    Serial.println(F("Ningún sensor respondió. No se publica data."));
+    return false;
+  }
 
   if (!mqtt.connected()) {
     Serial.println(F("MQTT desconectado: la medición quedó solo en el monitor serial."));
@@ -804,11 +987,6 @@ bool publishData() {
   char datetime[40];
   datetimeJson(fechaHora, datetime, sizeof(datetime));
 
-  char tempStr[16];
-  char humStr[16];
-  dtostrf(temperatura, 0, 1, tempStr);
-  dtostrf(humedad, 0, 1, humStr);
-
   char payload[MQTT_PAYLOAD_BYTES];
   JsonBuf json;
   jbInit(json, payload, sizeof(payload));
@@ -816,13 +994,18 @@ bool publishData() {
   jbQuoted(json, cfg.deviceId);
   jbAdd(json, ",\"event\":\"data\",\"datetime\":");
   jbAdd(json, datetime);
-  jbAdd(json, ",\"sensors\":[{\"type\":\"temp-humidity-sensor\",\"sensorModel\":\"DHT22\",\"role\":");
-  jbQuoted(json, SENSOR_ROLE);
-  jbAdd(json, ",\"data\":{\"temp\":");
-  jbAdd(json, tempStr);
-  jbAdd(json, ",\"humi\":");
-  jbAdd(json, humStr);
-  jbAdd(json, "}}]}");
+  jbAdd(json, ",\"sensors\":[");
+  bool first = true;
+  if (ok1) {
+    appendDhtSensor(json, first, SENSOR_ROLE_1, t1, h1);
+  }
+  if (ok2) {
+    appendDhtSensor(json, first, SENSOR_ROLE_2, t2, h2);
+  }
+  if (okBmp) {
+    appendBmpSensor(json, first, BMP_ROLE, pressure, bmpTemp);
+  }
+  jbAdd(json, "]}");
 
   if (json.overflow) {
     Serial.println(F("No se publica la medición: el JSON no cabe en el búfer."));
@@ -866,8 +1049,24 @@ void setup() {
 
   Serial.println();
   Serial.println(F("===================================="));
-  Serial.println(F(" Clima ESP32-C3: DHT22 + WiFi + MQTT"));
+  Serial.println(F(" Clima ESP32-C3: 2x DHT22 + BMP180 + WiFi + MQTT"));
   Serial.println(F("===================================="));
+  Serial.print(F("DHT1 DAT=GPIO"));
+  Serial.print(DHT1_PIN);
+  Serial.print(F(" role="));
+  Serial.println(SENSOR_ROLE_1);
+  Serial.print(F("DHT2 DAT=GPIO"));
+  Serial.print(DHT2_PIN);
+  Serial.print(F(" role="));
+  Serial.println(SENSOR_ROLE_2);
+#if BMP180_ENABLED
+  Serial.print(F("BMP180 SDA=GPIO"));
+  Serial.print(BMP_SDA_PIN);
+  Serial.print(F(" SCL=GPIO"));
+  Serial.print(BMP_SCL_PIN);
+  Serial.print(F(" role="));
+  Serial.println(BMP_ROLE);
+#endif
 
   if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER) {
     Serial.println(F("Despertar por temporizador."));
@@ -880,7 +1079,11 @@ void setup() {
   Serial.print(cfg.sleepMin);
   Serial.println(F(" min."));
 
-  dht.begin();
+  dht1.begin();
+  dht2.begin();
+#if BMP180_ENABLED
+  Wire.begin(BMP_SDA_PIN, BMP_SCL_PIN);
+#endif
   mqtt.setConnectionTimeout(MQTT_TIMEOUT_MS);
   mqtt.setTxPayloadSize(MQTT_PAYLOAD_BYTES);
   mqtt.onMessage(onMqttMessage);

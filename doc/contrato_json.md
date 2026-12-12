@@ -110,6 +110,16 @@ Con un solo sensor, la lista tiene un elemento. Sin hora:
 
 `type` es la capacidad lógica del sensor (`temp-humidity-sensor` para DHT11/DHT22 y equivalentes). `sensorModel` es el chip. `temp` en grados Celsius y `humi` en porcentaje, con un decimal. Si un sensor no responde, se omite de la lista. Si ninguno responde, el mensaje no se publica.
 
+### Presión barométrica (`pressure-sensor`)
+
+Un barómetro (BMP180, BMP085, BMP280…) va como un sensor más de la lista, con `type` `pressure-sensor`:
+
+```json
+{"type":"pressure-sensor","sensorModel":"BMP180","role":"ambient","data":{"pressure":1013.2,"seaLevel":1016.9,"altitude":30,"temp":22.4}}
+```
+
+`pressure` es la **presión de la estación en hectopascales (hPa)**, con un decimal: es la presión medida en el lugar, sin corregir a nivel del mar, por lo que baja con la altitud y sirve sobre todo para ver tendencias. `seaLevel` (hPa, opcional) es la presión reducida al nivel del mar, calculada en el ESP32 con la altitud real del nodo (`STATION_ALTITUDE_M`): `seaLevel = pressure / (1 - alt/44330)^5.255`. Solo se envía si esa altitud está configurada. `altitude` (m, opcional) es la **altitud de presión** con atmósfera estándar (1013,25 hPa): `44330 · (1 - (pressure/1013.25)^(1/5.255))`; es aproximada y cambia con el clima (~8 m por hPa). `temp` (°C) es la temperatura interna del chip y es opcional: es solo informativa (el sensor se calienta a sí mismo) y el servidor **no** la mezcla con la temperatura de los `temp-humidity-sensor` en el resumen del lugar.
+
 ## Configuración
 
 El mensaje va retenido. `v` tiene que ser `1` y `event` tiene que ser `"config"`. Si falta alguna de esas dos, o el valor no coincide, el mensaje entero se descarta.
@@ -180,6 +190,125 @@ Borra el espacio `clima` de la memoria permanente. El próximo despertar usa los
 
 Se publica retenido en el tópico `config` que la placa escucha en ese momento. Si el `deviceId` de fábrica es otro, el despertar siguiente se suscribe al tópico nuevo y este mensaje retenido queda en el tópico anterior.
 
+## Cámaras e `io-devices`
+
+`sensors[]` describe lo que el nodo **mide**. Las entradas y salidas que no son sensores (una cámara, más adelante un relé) van en un bloque aparte llamado `io-devices`. Una cámara es un dispositivo `node` más, con su propio `deviceId` (por ejemplo `LTO-000-003`). No duerme: queda conectada, manda status cada `sleepMin` minutos y escucha `config` y `cmd` todo el tiempo.
+
+Tópicos extra de la cámara (misma fórmula `cl/kope/iot/lto/<deviceId>/...`):
+
+| Tópico | Quién lo publica | QoS | Retain | Función |
+| --- | --- | --- | --- | --- |
+| `.../config` | El sistema central | 1 o 2 | Sí | Igual que en el clima, más `io-devices[].capture`. |
+| `.../cmd` | El sistema central | 1 | No | Orden puntual. No va retenido, así que no se repite al reconectar. |
+
+La cámara publica `status` y `data` con QoS 1. Las fotos no viajan por MQTT: se suben por HTTPS (más abajo).
+
+### Inventario (status completo)
+
+Con `report=full` el status de la cámara lleva el objeto `config` y el inventario `io-devices`:
+
+```json
+{
+  "v": 1,
+  "deviceId": "LTO-000-003",
+  "mac": "ecda3b123456",
+  "event": "wake",
+  "cause": "powerOn",
+  "datetime": "2026-12-06 09:30:00",
+  "sleepMin": 10,
+  "battery": 0.0,
+  "uptimeS": 12,
+  "rssi": -61,
+  "freeHeap": 182340,
+  "config": { "deviceId": "LTO-000-003", "role": "node", "sleepMin": 10 },
+  "io-devices": [
+    {
+      "id": "cam0",
+      "type": "camera",
+      "model": "OV3660",
+      "role": "snapshot",
+      "caps": { "frameSizes": ["QQVGA", "QVGA", "CIF", "VGA", "SVGA", "XGA", "SXGA", "UXGA"], "jpeg": true },
+      "capture": { "mode": "both", "everyMin": 10, "frameSize": "VGA", "quality": 12 }
+    }
+  ]
+}
+```
+
+El status corto no lleva `io-devices` ni `config`. `uptimeS`, `rssi` y `freeHeap` van en los dos.
+
+### Data de la cámara
+
+Después de arrancar y de cada captura la cámara publica un `data` sin sensores y con el estado de su `io-devices`:
+
+```json
+{
+  "v": 1,
+  "deviceId": "LTO-000-003",
+  "event": "data",
+  "datetime": "2026-12-06 09:30:20",
+  "sensors": [],
+  "io-devices": [
+    {
+      "id": "cam0",
+      "type": "camera",
+      "model": "OV3660",
+      "role": "snapshot",
+      "data": { "ready": true, "frameSize": "VGA", "quality": 12, "mode": "both", "everyMin": 10, "lastBytes": 41230, "lastUploadOk": true }
+    }
+  ]
+}
+```
+
+El servidor acepta un `data` con `sensors` vacío cuando trae al menos un `io-devices`. Ese inventario alimenta los badges del lugar (`OV3660 · snapshot`) y la tarjeta de cámaras del admin.
+
+### Config de captura
+
+Dentro del config retenido, `io-devices` es una lista de objetos con el `id` de la cámara y su bloque `capture`. Solo cambian las claves presentes:
+
+```json
+{
+  "v": 1,
+  "event": "config",
+  "sleepMin": 10,
+  "io-devices": [
+    { "id": "cam0", "capture": { "mode": "both", "everyMin": 10, "frameSize": "VGA", "quality": 12 } }
+  ]
+}
+```
+
+| Campo | Tipo | Regla |
+| --- | --- | --- |
+| `io-devices[].id` | texto | Identificador de la cámara (`cam0` por defecto, hasta 32 caracteres). Si no coincide con el de la placa, el bloque se ignora. |
+| `capture.mode` | texto | `interval` (por tiempo), `demand` (solo con `cmd`) o `both`. |
+| `capture.everyMin` | número | Minutos entre fotos en `interval` o `both`. De 1 a 1440. |
+| `capture.frameSize` | texto | `QQVGA`, `QVGA`, `CIF`, `VGA`, `SVGA`, `XGA`, `SXGA` o `UXGA`. Sin PSRAM se limita a `VGA`. |
+| `capture.quality` | número | Calidad JPEG de 10 (mejor) a 63 (más comprimida). |
+
+Tamaño, calidad, intervalo y modo se aplican en caliente. Cambiar WiFi, broker, `deviceId` o `clientId` reinicia la placa.
+
+### Orden de captura (`cmd`)
+
+```json
+{"v":1,"cmd":"capture","ioId":"cam0","reqId":"4f1c0a52d9e94b0c8a7e5d3b2a190f66"}
+```
+
+`v` tiene que ser `1`. `ioId` es opcional (si viene y no coincide, se ignora). `reqId` es opcional, de hasta 39 letras, números o guiones; la cámara lo devuelve en la subida (`X-Request-Id`) y el servidor lo usa para confirmar la foto. Un `reqId` repetido se ignora.
+
+### Subida de la foto (HTTPS)
+
+`POST https://iot.kope.cl/api/v1/ingest/image` con el JPEG crudo como cuerpo:
+
+| Cabecera | Obligatoria | Valor |
+| --- | --- | --- |
+| `Content-Type` | Sí | `image/jpeg` |
+| `X-Device-Key` | Sí | La `apiKey` del dispositivo. |
+| `X-Device-Id` | Sí | El `deviceId`. |
+| `X-Io-Id` | No | `cam0`. |
+| `X-Request-Id` | No | El `reqId` del `cmd`, si la foto responde a una orden. |
+| `X-Captured-At` | No | `AAAA-MM-DD hh:mm:ss`. |
+
+Respuestas: `200` con `{"result":"accepted","imageId":…,"bytes":…}`, `400` si no es un JPEG, `401` si falta o falla la clave, `404` si el dispositivo no existe, `413` si pasa de 2 MB, `429` si el mismo dispositivo sube dos fotos en menos de 3 segundos y `507` si al disco del servidor le quedan menos de 300 MB. El servidor guarda las fotos 14 días y conserva siempre la última de cada cámara.
+
 ## Diccionario de datos
 
 ### Comunes
@@ -229,12 +358,15 @@ Se publica retenido en el tópico `config` que la placa escucha en ese momento. 
 
 | Campo | Tipo | Regla |
 | --- | --- | --- |
-| `type` | texto | Capacidad lógica. Para temperatura+humedad: `temp-humidity-sensor` (DHT11, DHT22, etc.). |
-| `sensorModel` | texto | Modelo del sensor, por ejemplo `DHT22` o `DHT11`. |
+| `type` | texto | Capacidad lógica. Temperatura+humedad: `temp-humidity-sensor` (DHT11, DHT22, etc.). Presión: `pressure-sensor` (BMP180, BMP280, etc.). |
+| `sensorModel` | texto | Modelo del sensor, por ejemplo `DHT22`, `DHT11` o `BMP180`. |
 | `role` | texto | Papel del sensor en el nodo: `ambient`, `indoor`, `outdoor`. No es el `role` del dispositivo. |
 | `data` | objeto | Mediciones de ese sensor. |
 | `data.temp` | número | Temperatura en grados Celsius, un decimal. |
 | `data.humi` | número | Humedad relativa en porcentaje, un decimal. |
+| `data.pressure` | número | Solo `pressure-sensor`: presión de la estación en hPa, un decimal (rango válido 300 a 1100). |
+| `data.seaLevel` | número | Opcional, `pressure-sensor`: presión reducida al nivel del mar en hPa, un decimal. |
+| `data.altitude` | número | Opcional, `pressure-sensor`: altitud de presión en metros, entera (aproximada). |
 
 ### Configuración entrante
 
